@@ -1,19 +1,54 @@
 // Servidor único do sistema Hora Extra (Vercel Serverless Function).
-// Banco: Upstash Redis via REST. Sem dependências npm.
+// Banco: Supabase PostgreSQL via REST. Sem dependências npm.
 const crypto = require('crypto');
-// Aceita os nomes de variável do Upstash com ou sem prefixo (ex.: horaextra_KV_REST_API_URL).
-const envFind = (...suf) => { const k = Object.keys(process.env).find(n => suf.some(s => n === s || n.endsWith('_' + s))); return k ? process.env[k] : undefined; };
-const RURL = envFind('KV_REST_API_URL', 'UPSTASH_REDIS_REST_URL');
-const RTOK = envFind('KV_REST_API_TOKEN', 'UPSTASH_REDIS_REST_TOKEN');
+const RURL = process.env.SUPABASE_URL || 'https://kkhobfznoipumixlfocz.supabase.co';
+const RTOK = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const SENHA = process.env.COORD_PASSWORD || '';
 const SEG = process.env.AUTH_SECRET || SENHA;
 const TZ = process.env.APP_TZ || 'America/Sao_Paulo';
 
-async function R(...cmd) {
-  const r = await fetch(RURL, { method: 'POST', headers: { Authorization: 'Bearer ' + RTOK, 'Content-Type': 'application/json' }, body: JSON.stringify(cmd) });
-  const j = await r.json();
-  if (j.error) throw new Error(j.error);
-  return j.result;
+// Redis-compatible adapter. Each hash field is a separate PostgreSQL row.
+async function db(method, filters, body, prefer) {
+  const url = new URL(RURL.replace(/\/$/, '') + '/rest/v1/hora_extra_records');
+  for (const [key, value] of Object.entries(filters || {})) url.searchParams.set(key, value);
+  const headers = { apikey: RTOK, 'Content-Type': 'application/json' };
+  if (!RTOK.startsWith('sb_')) headers.Authorization = 'Bearer ' + RTOK;
+  if (prefer) headers.Prefer = prefer;
+  const response = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(20000) });
+  if (!response.ok) { console.error('Supabase request failed', method, response.status); throw new Error('Falha na comunicação com o banco (' + response.status + ').'); }
+  const raw = await response.text();
+  return raw ? JSON.parse(raw) : null;
+}
+async function R(op, k, ...args) {
+  const filters = { redis_key: 'eq.' + k };
+  if (op === 'GET' || op === 'HGET') {
+    const rows = await db('GET', { ...filters, field: 'eq.' + (op === 'GET' ? '' : args[0]), select: 'value' });
+    return rows.length ? JSON.stringify(rows[0].value) : null;
+  }
+  if (op === 'SET' || op === 'HSET') {
+    const field = op === 'SET' ? '' : args[0];
+    const value = JSON.parse(op === 'SET' ? args[0] : args[1]);
+    await db('POST', { on_conflict: 'redis_key,field' }, { redis_key: k, field, value }, 'resolution=merge-duplicates,return=minimal');
+    return op === 'SET' ? 'OK' : 1;
+  }
+  if (op === 'HGETALL') {
+    const out = [];
+    for (let offset = 0; ; ) {
+      const rows = await db('GET', { ...filters, select: 'field,value', order: 'field.asc', limit: '100', offset: String(offset) });
+      if (!rows.length) break;
+      for (const row of rows) out.push(row.field, JSON.stringify(row.value));
+      offset += rows.length;
+    }
+    return out;
+  }
+  if (op === 'HDEL') {
+    for (let i = 0; i < args.length; i += 50) {
+      const quoted = args.slice(i, i+50).map(x => JSON.stringify(String(x))).join(',');
+      await db('DELETE', { ...filters, field: 'in.(' + quoted + ')' }, undefined, 'return=minimal');
+    }
+    return args.length;
+  }
+  throw new Error('Operação de banco não suportada.');
 }
 const parse = v => { try { return JSON.parse(v); } catch (e) { return null; } };
 const norm = s => String(s == null ? '' : s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
@@ -54,7 +89,7 @@ module.exports = async (req, res) => {
   const send = (c, o) => res.status(c).json(o);
   if (req.method !== 'POST') return send(405, { erro: 'Método inválido' });
   if (!RURL || !RTOK) {
-    const nomes = Object.keys(process.env).filter(n => /KV|REDIS|UPSTASH/i.test(n)).join(', ') || 'nenhuma';
+    const nomes = 'SUPABASE_SERVICE_ROLE_KEY';
     return send(500, { erro: 'Banco não configurado. Variáveis de banco encontradas: ' + nomes + '. Se o banco já foi conectado, faça um Redeploy.' });
   }
   const b = (typeof req.body === 'string' ? parse(req.body) : req.body) || {};
