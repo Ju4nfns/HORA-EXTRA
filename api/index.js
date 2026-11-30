@@ -2,7 +2,9 @@
 // Banco: Supabase PostgreSQL via REST. Sem dependências npm.
 const crypto = require('crypto');
 const RURL = process.env.SUPABASE_URL || 'https://kkhobfznoipumixlfocz.supabase.co';
-const RTOK = process.env.SUPABASE_SERVICE_ROLE_KEY;
+// Normalize clipboard whitespace before constructing HTTP headers.
+const RTOK = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim().replace(/^["']|["']$/g, '').replace(/[\s\u200B-\u200D\uFEFF]/g, '');
+const validKey = /^(?:sb_secret_[A-Za-z0-9_-]+|[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/.test(RTOK);
 const SENHA = process.env.COORD_PASSWORD || '';
 const SEG = process.env.AUTH_SECRET || SENHA;
 const TZ = process.env.APP_TZ || 'America/Sao_Paulo';
@@ -14,7 +16,8 @@ async function db(method, filters, body, prefer) {
   const headers = { apikey: RTOK, 'Content-Type': 'application/json' };
   if (!RTOK.startsWith('sb_')) headers.Authorization = 'Bearer ' + RTOK;
   if (prefer) headers.Prefer = prefer;
-  const response = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(20000) });
+  let response;
+  try { response = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(20000) }); } catch { throw new Error('Não foi possível conectar ao Supabase.'); }
   if (!response.ok) { console.error('Supabase request failed', method, response.status); throw new Error('Falha na comunicação com o banco (' + response.status + ').'); }
   const raw = await response.text();
   return raw ? JSON.parse(raw) : null;
@@ -88,7 +91,7 @@ module.exports = async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const send = (c, o) => res.status(c).json(o);
   if (req.method !== 'POST') return send(405, { erro: 'Método inválido' });
-  if (!RURL || !RTOK) {
+  if (!RURL || !validKey) {
     const nomes = 'SUPABASE_SERVICE_ROLE_KEY';
     return send(500, { erro: 'Banco não configurado. Variáveis de banco encontradas: ' + nomes + '. Se o banco já foi conectado, faça um Redeploy.' });
   }
@@ -231,5 +234,5 @@ module.exports = async (req, res) => {
       }
       default: return send(400, { erro: 'Ação inválida.' });
     }
-  } catch (e) { return send(500, { erro: 'Erro no servidor: ' + e.message }); }
+  } catch (e) { return send(500, { erro: 'Não foi possível concluir a operação no servidor. Tente novamente.' }); }
 };
